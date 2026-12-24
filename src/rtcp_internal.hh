@@ -23,6 +23,7 @@
 #include <deque>
 #include <atomic>
 #include <condition_variable>
+#include <chrono>
 
 namespace uvgrtp {
 
@@ -172,8 +173,14 @@ namespace uvgrtp {
         rtp_error_t stop();
 
         /* Generate either RTCP Sender or Receiver report and sent it to all participants
-         * Return RTP_OK on success and RTP_ERROR on error */
-        rtp_error_t generate_report();
+         * Return RTP_OK on success and RTP_ERROR on error
+         *
+         * app_flush: an extra compound packet sent because an APP packet was queued
+         * (see send_app_packet). It carries SR/RR without report blocks, SDES and the
+         * queued APP packets, and leaves the per-interval statistics for the next
+         * periodic report untouched. Sent even before any participant is known,
+         * since the remote address is configured. */
+        rtp_error_t generate_report(bool app_flush = false);
 
         /* Handle incoming RTCP packet (first make sure it's a valid RTCP packet)
          * This function will call one of the above functions internally
@@ -633,6 +640,17 @@ namespace uvgrtp {
         std::mutex send_app_mutex_;
         std::mutex runner_mutex_;
         std::condition_variable runner_cv_;
+
+        /* Set by send_app_packet, guarded by runner_mutex_: the runner sends a compound
+         * packet carrying the queued APP packets without waiting for the periodic report,
+         * at most one per APP_FLUSH_MIN_INTERVAL_MS. */
+        bool app_flush_pending_ = false;
+        std::chrono::steady_clock::time_point last_app_flush_ = {};
+
+        /* Waits until deadline, sending APP flushes as they are requested.
+         * Returns false once the instance stops. Called by the runner thread only. */
+        bool wait_until_next_report(std::chrono::steady_clock::time_point deadline);
+        bool has_queued_app_packets();
 
         std::unique_ptr<std::thread> report_generator_;
         std::shared_ptr<uvgrtp::socket> rtcp_socket_;

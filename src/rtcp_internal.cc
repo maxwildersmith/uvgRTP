@@ -23,6 +23,7 @@
 #include <ws2ipdef.h>
 #endif
 
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +36,13 @@ const uint32_t MIN_SEQUENTIAL = 2;
 const uint32_t MAX_DROPOUT = 3000;
 const uint32_t MAX_MISORDER = 100;
 const uint32_t DEFAULT_RTCP_INTERVAL_MS = 5000;
+
+/* An APP packet is sent with an extra compound packet right after it is queued instead of
+ * waiting for the next periodic report, whose interval has a 5 s floor for a sender (see
+ * rtcp_interval). This bounds how often that can happen per stream: queued APP packets
+ * beyond the bound wait at most this long, and RTCP stays a small share of the session
+ * bandwidth (RFC 3550 6.2 lets an application send extra packets as long as it does so). */
+const uint32_t APP_FLUSH_MIN_INTERVAL_MS = 200;
 
 const uint32_t MAX_SUPPORTED_PARTICIPANTS = 31;
 /* Fixed RTCP timeout in seconds: source is considered timed out after
@@ -323,7 +331,12 @@ void uvgrtp::rtcp_internal::rtcp_runner(rtcp_internal* rtcp)
     // RFC 3550 says to wait half interval before sending first report
     uint32_t initial_sleep_ms = rtcp->get_rtcp_interval_ms() / 2;
     UVG_LOG_DEBUG("Sleeping for %u ms before sending first RTCP report", initial_sleep_ms);
-    std::this_thread::sleep_for(std::chrono::milliseconds(initial_sleep_ms));
+    // Interruptible so an APP packet queued during the first half interval still leaves at once
+    if (!rtcp->wait_until_next_report(std::chrono::steady_clock::now() + std::chrono::milliseconds(initial_sleep_ms)))
+    {
+        UVG_LOG_DEBUG("Exited RTCP loop");
+        return;
+    }
 
     uint32_t current_interval_ms = rtcp->get_rtcp_interval_ms();
     rtp_error_t ret = RTP_OK;
@@ -388,10 +401,73 @@ void uvgrtp::rtcp_internal::rtcp_runner(rtcp_internal* rtcp)
 
         UVG_LOG_DEBUG("RTCP wait before next packet: %.6f s with %i members, rtcp size: %lu, bandwidth %f, local SSRC: %lu", interval_s, members, rtcp->avg_rtcp_size_, rtcp->rtcp_bandwidth_, (unsigned long)rtcp->ssrc_->load());
 
-        std::unique_lock<std::mutex> lock(rtcp->get_runner_mutex());
-        rtcp->get_runner_cv().wait_for(lock, std::chrono::milliseconds(current_interval_ms), [&]() { return !rtcp->is_active(); });
+        if (!rtcp->wait_until_next_report(std::chrono::steady_clock::now() + std::chrono::milliseconds(current_interval_ms)))
+        {
+            break;
+        }
     }
     UVG_LOG_DEBUG("Exited RTCP loop");
+}
+
+bool uvgrtp::rtcp_internal::wait_until_next_report(std::chrono::steady_clock::time_point deadline)
+{
+    std::unique_lock<std::mutex> lock(runner_mutex_);
+    while (active_)
+    {
+        auto now = std::chrono::steady_clock::now();
+        auto wake_at = deadline;
+        bool rate_limited = false;
+
+        if (app_flush_pending_)
+        {
+            auto allowed = last_app_flush_ + std::chrono::milliseconds(APP_FLUSH_MIN_INTERVAL_MS);
+            if (now >= allowed)
+            {
+                app_flush_pending_ = false;
+                last_app_flush_ = now;
+
+                // generate_report takes participants_mutex_, which is held around
+                // add_participant's own lock of runner_mutex_: never hold both
+                lock.unlock();
+                if (generate_report(true) != RTP_OK)
+                {
+                    UVG_LOG_DEBUG("Failed to send RTCP packet with queued APP packets");
+                }
+                bool more = has_queued_app_packets();
+                lock.lock();
+                if (more)
+                {
+                    app_flush_pending_ = true;
+                }
+                continue;
+            }
+            rate_limited = true;
+            wake_at = (std::min)(deadline, allowed);
+        }
+
+        if (now >= deadline)
+        {
+            return true;
+        }
+
+        runner_cv_.wait_until(lock, wake_at, [&]() {
+            return !active_ || (app_flush_pending_ && !rate_limited);
+        });
+    }
+    return false;
+}
+
+bool uvgrtp::rtcp_internal::has_queued_app_packets()
+{
+    std::lock_guard<std::mutex> lock(packet_mutex_);
+    for (auto& app_name : app_packets_)
+    {
+        if (!app_name.second.empty())
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 
@@ -1888,16 +1964,24 @@ uint32_t uvgrtp::rtcp_internal::size_of_compound_packet(uint16_t reports,
     return compound_packet_size;
 }
 
-rtp_error_t uvgrtp::rtcp_internal::generate_report()
+rtp_error_t uvgrtp::rtcp_internal::generate_report(bool app_flush)
 {
-    /* Check the participants_ map. If there is no other participants, don't send report */
-    if (participants_.empty()) {
+    /* Check the participants_ map. If there is no other participants, don't send report.
+     * An APP flush goes out anyway: the remote address is configured, and the remote only
+     * becomes a participant once its own first RTCP packet arrives, which is exactly the
+     * delay the flush exists to avoid. */
+    if (participants_.empty() && !app_flush) {
         UVG_LOG_DEBUG("No other participants in this session. Report not sent.");
         return RTP_OK;
 
     }
 
     std::lock_guard<std::mutex> lock(packet_mutex_);
+    if (app_flush && (hooked_app_ || size_of_ready_app_packets() == 0))
+    {
+        // already carried by a periodic report, or APPs come from hooks at report time
+        return RTP_OK;
+    }
     rtcp_pkt_sent_count_++;
 
     bool sr_packet = our_stats.sent_rtp_packet;
@@ -1908,10 +1992,12 @@ rtp_error_t uvgrtp::rtcp_internal::generate_report()
 
     // Unique lock unlocks when exiting the scope, locking can be deferred
     std::unique_lock<std::mutex> prtcp_lock(participants_mutex_);
+    // An APP flush carries no report blocks so the loss/jitter intervals of the periodic
+    // reports are not cut short by it
     uint8_t reports = 0;
     for (auto& p : participants_)
     {
-        if (p.second->stats.received_rtp_packet)
+        if (!app_flush && p.second->stats.received_rtp_packet)
         {
             ++reports;
         }
@@ -1993,7 +2079,10 @@ rtp_error_t uvgrtp::rtcp_internal::generate_report()
             return RTP_GENERIC_ERROR;
         }
 
-        our_stats.sent_rtp_packet = false;
+        if (!app_flush)
+        {
+            our_stats.sent_rtp_packet = false;
+        }
 
         // [Thong]
         if (rtt_hook_) {
@@ -2027,7 +2116,7 @@ rtp_error_t uvgrtp::rtcp_internal::generate_report()
     for (auto& p : participants_)
     {
         // only add report blocks if we have received data from them
-        if (p.second->stats.received_rtp_packet)
+        if (!app_flush && p.second->stats.received_rtp_packet)
         {
             uint32_t dropped_packets = p.second->stats.lost_pkts;
 
@@ -2200,6 +2289,16 @@ rtp_error_t uvgrtp::rtcp_internal::send_app_packet(const char* name, uint8_t sub
     }
     app_packets_[name].emplace_back(name, subtype, payload_len, std::move(pl));
     packet_mutex_.unlock();
+
+    // Hand it to the runner to send now instead of with the next periodic report
+    if (!hooked_app_)
+    {
+        {
+            std::lock_guard<std::mutex> lock(runner_mutex_);
+            app_flush_pending_ = true;
+        }
+        runner_cv_.notify_all();
+    }
 
     return RTP_OK;
 }
