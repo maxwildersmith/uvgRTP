@@ -457,7 +457,7 @@ rtp_error_t uvgrtp::socket::__sendto(sockaddr_in& addr, sockaddr_in6& addr6, boo
         nsend = ::sendto(socket_, buf, buf_len, send_flags, (const struct sockaddr*)&addr, sizeof(addr));
     }
     if (nsend == -1) {
-        UVG_LOG_ERROR("Failed to send data: %s", strerror(errno));
+        UVG_LIMIT_LOG(UVG_LOG_ERROR("Failed to send data: %s", strerror(errno)));
 
         if (bytes_sent) {
             *bytes_sent = -1;
@@ -480,10 +480,10 @@ rtp_error_t uvgrtp::socket::__sendto(sockaddr_in& addr, sockaddr_in6& addr6, boo
     if (result == -1) {
         win_get_last_error();
         if (ipv6_) {
-            UVG_LOG_ERROR("Failed to send to %s", sockaddr_ip6_to_string(addr6).c_str());
+            UVG_LIMIT_LOG(UVG_LOG_ERROR("Failed to send to %s", sockaddr_ip6_to_string(addr6).c_str()));
         }
         else {
-            UVG_LOG_ERROR("Failed to send to %s", sockaddr_to_string(addr).c_str());
+            UVG_LIMIT_LOG(UVG_LOG_ERROR("Failed to send to %s", sockaddr_to_string(addr).c_str()));
         }
 
         if (bytes_sent)
@@ -545,7 +545,7 @@ rtp_error_t uvgrtp::socket::__sendtov(
     header_.msg_hdr.msg_controllen = 0;
 
     if (sendmmsg(socket_, &header_, 1, send_flags) < 0) {
-        UVG_LOG_ERROR("Failed to send RTP frame: %s!", strerror(errno));
+        UVG_LIMIT_LOG(UVG_LOG_ERROR("Failed to send RTP frame: %s!", strerror(errno)));
         set_bytes(bytes_sent, -1);
         return RTP_SEND_ERROR;
     }
@@ -576,10 +576,10 @@ rtp_error_t uvgrtp::socket::__sendtov(
     if (success != 0) {
         win_get_last_error();
         if (ipv6_) {
-            UVG_LOG_ERROR("Failed to send to %s", sockaddr_ip6_to_string(addr6).c_str());
+            UVG_LIMIT_LOG(UVG_LOG_ERROR("Failed to send to %s", sockaddr_ip6_to_string(addr6).c_str()));
         }
         else {
-            UVG_LOG_ERROR("Failed to send to %s", sockaddr_to_string(addr).c_str());
+            UVG_LIMIT_LOG(UVG_LOG_ERROR("Failed to send to %s", sockaddr_to_string(addr).c_str()));
         }
 
         set_bytes(bytes_sent, -1);
@@ -678,7 +678,7 @@ rtp_error_t uvgrtp::socket::__sendtov(
 
     while (bptr > npkts) {
         if (sendmmsg(socket_, hptr, npkts, send_flags) < 0) {
-            log_platform_error("sendmmsg(2) failed");
+            UVG_LIMIT_LOG(log_platform_error("sendmmsg(2) failed"));
             return_value = RTP_SEND_ERROR;
             break;
         }
@@ -690,7 +690,7 @@ rtp_error_t uvgrtp::socket::__sendtov(
     if (return_value == RTP_OK)
     {
         if (sendmmsg(socket_, hptr, bptr, send_flags) < 0) {
-            log_platform_error("sendmmsg(2) failed");
+            UVG_LIMIT_LOG(log_platform_error("sendmmsg(2) failed"));
             return_value = RTP_SEND_ERROR;
         }
     }
@@ -764,10 +764,10 @@ send_:
                 UVG_LOG_DEBUG("WSASendTo failed with error %li", error);
                 log_platform_error("WSASendTo() failed");
                 if (ipv6_) {
-                    UVG_LOG_ERROR("Failed to send to %s", sockaddr_ip6_to_string(addr6).c_str());
+                    UVG_LIMIT_LOG(UVG_LOG_ERROR("Failed to send to %s", sockaddr_ip6_to_string(addr6).c_str()));
                 }
                 else {
-                    UVG_LOG_ERROR("Failed to send to %s", sockaddr_to_string(addr).c_str());
+                    UVG_LIMIT_LOG(UVG_LOG_ERROR("Failed to send to %s", sockaddr_to_string(addr).c_str()));
                 }
             }
 

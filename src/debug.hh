@@ -6,6 +6,9 @@
 #include <winbase.h>
 #endif
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
@@ -104,6 +107,34 @@ static inline void uvgrtp_debug(const char *level, const char *function, const c
 #define UVG_LOG_WARN(...)  uvgrtp_debug(LOG_LEVEL_WARN,  __func__, __VA_ARGS__)
 #define UVG_LOG_INFO(...)  uvgrtp_debug(LOG_LEVEL_INFO,  __func__, __VA_ARGS__)
 #endif
+
+/* Whether a message that can repeat for every packet may be printed now: the first
+ * one is, then at most one every 10 s with the number left out. A peer that is out of
+ * reach otherwise fills the log with several lines per packet for as long as it is gone. */
+static inline bool uvgrtp_may_log(std::atomic<int64_t>& next_ms, std::atomic<uint64_t>& left_out)
+{
+    const int saved_errno = errno;
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t next = next_ms.load(std::memory_order_relaxed);
+    const bool print = now >= next && next_ms.compare_exchange_strong(next, now + 10000);
+
+    if (!print) {
+        left_out.fetch_add(1, std::memory_order_relaxed);
+    } else if (const uint64_t n = left_out.exchange(0)) {
+        UVG_LOG_WARN("%llu more like the next message were left out", (unsigned long long)n);
+        (void)n;
+    }
+    errno = saved_errno;
+    return print;
+}
+
+/* Runs a logging statement under the limit above; every place in the code has its own. */
+#define UVG_LIMIT_LOG(statement) do { \
+        static std::atomic<int64_t> next_ms_{ INT64_MIN }; \
+        static std::atomic<uint64_t> left_out_{ 0 }; \
+        if (uvgrtp_may_log(next_ms_, left_out_)) { statement; } \
+    } while (0)
 
 static inline void log_platform_error(const char *aux)
 {

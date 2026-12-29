@@ -371,7 +371,7 @@ rtp_error_t uvgrtp::frame_queue::flush_queue(sockaddr_in& addr, sockaddr_in6& ad
 
             //  send pkt vects
             if (socket_->sendto(ssrc, addr, addr6, active_->packets[i], 0) != RTP_OK) {
-                UVG_LOG_ERROR("Failed to send packet: %li", errno);
+                UVG_LIMIT_LOG(UVG_LOG_ERROR("Failed to send packet: %li", errno));
                 (void)deinit_transaction();
                 return RTP_SEND_ERROR;
             }
@@ -379,7 +379,7 @@ rtp_error_t uvgrtp::frame_queue::flush_queue(sockaddr_in& addr, sockaddr_in6& ad
 
     }
     else if (socket_->sendto(ssrc, addr, addr6, active_->packets, 0) != RTP_OK) {
-        UVG_LOG_ERROR("Failed to flush the message queue: %li", errno);
+        UVG_LIMIT_LOG(UVG_LOG_ERROR("Failed to flush the message queue: %li", errno));
         (void)deinit_transaction();
         return RTP_SEND_ERROR;
     }
