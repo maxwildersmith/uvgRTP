@@ -176,7 +176,11 @@ rtp_error_t uvgrtp::reception_flow::stop()
     if (!active_) {
         return RTP_OK;
     }
-    should_stop_ = true;
+    {
+        // under the lock, so the processing thread cannot miss it between its check and its wait
+        std::lock_guard<std::mutex> wl(wait_mtx_);
+        should_stop_ = true;
+    }
     process_cond_.notify_all();
 
     if (receiver_ != nullptr && receiver_->joinable())
@@ -481,7 +485,12 @@ void uvgrtp::reception_flow::receiver(std::shared_ptr<uvgrtp::socket> socket)
                 last_ring_write_index_ = next_write_index;
             }
 
-            // start processing the packets by waking the processing thread
+            // start processing the packets by waking the processing thread. Taking the lock first means that
+            // thread either has not checked the buffer yet or is already waiting: without it, a packet
+            // written between its check and its wait stayed in the buffer until the next packet arrived
+            {
+                std::lock_guard<std::mutex> wl(wait_mtx_);
+            }
             process_cond_.notify_one();
         }
     }
@@ -503,12 +512,15 @@ void uvgrtp::reception_flow::process_packet(int rce_flags)
     while (!should_stop_)
     {
         // go to sleep waiting for something to process
-        process_cond_.wait(lk); 
+        process_cond_.wait(lk, [this] { return should_stop_ || ring_read_index_ != last_ring_write_index_; });
 
         if (should_stop_)
         {
             break;
         }
+
+        // not held while processing: the receiver takes it to wake us and must get back to the socket
+        lk.unlock();
 
         // process all available reads in one go
         while (ring_read_index_ != last_ring_write_index_)
@@ -671,6 +683,7 @@ void uvgrtp::reception_flow::process_packet(int rce_flags)
 #endif
             }
         }
+        lk.lock();
     }
 
     UVG_LOG_DEBUG("Total processed packets: %li", processed_packets);
