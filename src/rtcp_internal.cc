@@ -370,7 +370,7 @@ void uvgrtp::rtcp_internal::rtcp_runner(rtcp_internal* rtcp)
 
         if ((ret = rtcp->generate_report()) != RTP_OK && ret != RTP_NOT_READY)
         {
-            UVG_LOG_INFO("Failed to send RTCP status report!");
+            UVG_LIMIT_LOG(UVG_LOG_INFO("Failed to send RTCP status report!"));
         }
 
         // Here we check if there are any timed out sources
@@ -1885,7 +1885,7 @@ rtp_error_t uvgrtp::rtcp_internal::send_rtcp_packet_to_participants(uint8_t* fra
         std::lock_guard<std::mutex> prtcp_lock(participants_mutex_);
         if ((ret = rtcp_socket_->sendto(socket_address_, socket_address_ipv6_, frame, frame_size, 0)) != RTP_OK)
         {
-            UVG_LOG_ERROR("Sending rtcp packet with sendto() failed!");
+            UVG_LIMIT_LOG(UVG_LOG_ERROR("Sending rtcp packet with sendto() failed!"));
         }
 
         update_avg_rtcp_size(frame_size);
